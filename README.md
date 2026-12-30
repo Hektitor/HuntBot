@@ -3,7 +3,7 @@
 Self-hosted Discord bot (`discord.py` + SQLite) for managing a "Dead Man's Hunt" item * condition test matrix.
 
 ## Architecture
-The codebase is split into modular components with a unidirectional dependency flow (`main` → `commands` → `db`):
+The codebase is split into modular components with a unidirectional dependency flow (`main` -> `commands` -> `db`):
 
 ```text
 HunterBot/
