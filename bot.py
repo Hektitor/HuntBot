@@ -1,8 +1,9 @@
-from dotenv import load_dotenv
-load_dotenv(override=True)
-
 import os
+import sqlite3
 from pathlib import Path
+
+import discord
+from discord import app_commands
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent / ".env", override=True)
@@ -14,56 +15,67 @@ if not os.getenv("SSL_CERT_FILE"):
     except (ImportError, AttributeError):
         pass
 
-import os
-import sqlite3
-import discord
-from discord import app_commands
+DB_PATH = os.getenv("HUNT_DB_PATH", "hunt.db")
+Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
 
-GUILD_ID = discord.Object(id=218357623257300992)  # paste the numeric ID
-
-async def setup_hook(self):
-    self.tree.copy_global_to(guild=GUILD_ID)
-    await self.tree.sync(guild=GUILD_ID)
-
+_guild_id_raw = os.getenv("GUILD_ID", "").strip()
+GUILD_ID = discord.Object(id=int(_guild_id_raw)) if _guild_id_raw.isdigit() else None
 
 # --- 1. Database Setup (SQLite) ---
-conn = sqlite3.connect("hunt.db")
-cur = conn.cursor()
+def _open_db(db_path: str = DB_PATH, *, autocommit: bool = False) -> sqlite3.Connection:
+    conn = sqlite3.connect(
+        db_path,
+        timeout=120.0,
+        isolation_level=None if autocommit else "DEFERRED",
+    )
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA journal_mode = WAL;")
+    return conn
 
-cur.executescript("""
-CREATE TABLE IF NOT EXISTS items (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT UNIQUE NOT NULL
-);
-CREATE TABLE IF NOT EXISTS conditions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT UNIQUE NOT NULL
-);
-CREATE TABLE IF NOT EXISTS tests (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    item_id INTEGER NOT NULL,
-    condition_id INTEGER NOT NULL,
-    completed_by TEXT,
-    UNIQUE(item_id, condition_id),
-    FOREIGN KEY(item_id) REFERENCES items(id),
-    FOREIGN KEY(condition_id) REFERENCES conditions(id)
-);
 
-CREATE TABLE IF NOT EXISTS hunt_steps (
-    step_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    step_name TEXT NOT NULL UNIQUE,
-    reset_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
+def _init_db(db_path: str = DB_PATH) -> None:
+    with _open_db(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS conditions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_id INTEGER NOT NULL,
+                condition_id INTEGER NOT NULL,
+                completed_by TEXT,
+                UNIQUE(item_id, condition_id),
+                FOREIGN KEY(item_id) REFERENCES items(id),
+                FOREIGN KEY(condition_id) REFERENCES conditions(id)
+            );
+            CREATE TABLE IF NOT EXISTS hunt_steps (
+                step_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                step_name TEXT NOT NULL UNIQUE,
+                reset_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS archived_tests (
+                step_id INTEGER NOT NULL,
+                item_name TEXT NOT NULL,
+                condition_name TEXT NOT NULL,
+                tested_by TEXT NOT NULL,
+                completed_at TEXT,
+                FOREIGN KEY (step_id) REFERENCES hunt_steps(step_id)
+            );
+            """
+        )
+        # Keep lowercase 'none' consistent with _norm_key()
+        conn.execute("INSERT OR IGNORE INTO conditions (name) VALUES ('none');")
+        conn.commit()
 
-CREATE TABLE IF NOT EXISTS archived_tests (
-    step_id INTEGER NOT NULL,
-    item_name TEXT NOT NULL,
-    condition_name TEXT NOT NULL,
-    tested_by TEXT NOT NULL,
-    completed_at TEXT,
-    FOREIGN KEY (step_id) REFERENCES hunt_steps(step_id)
-);
-""")
+
+_init_db(DB_PATH)
+
 
 def _norm_key(value: str) -> str:
     return " ".join(value.strip().lower().split())
@@ -73,20 +85,21 @@ def _is_admin(interaction: discord.Interaction) -> bool:
     return bool(interaction.guild and interaction.user.guild_permissions.administrator)
 
 
-def _vacuum_db(db_path: str = "hunt.db") -> None:
+def _vacuum_db(db_path: str = DB_PATH) -> None:
     # VACUUM cannot run inside an open transaction in sqlite3
-    conn = sqlite3.connect(db_path, isolation_level=None)
+    conn = _open_db(db_path, autocommit=True)
     try:
         conn.execute("VACUUM;")
     finally:
         conn.close()
+
 
 async def item_autocomplete(
     interaction: discord.Interaction,
     current: str,
 ) -> list[app_commands.Choice[str]]:
     needle = _norm_key(current)
-    with sqlite3.connect("hunt.db") as conn:
+    with _open_db(DB_PATH) as conn:
         rows = conn.execute(
             """
             SELECT name FROM items
@@ -104,7 +117,7 @@ async def condition_autocomplete(
     current: str,
 ) -> list[app_commands.Choice[str]]:
     needle = _norm_key(current)
-    with sqlite3.connect("hunt.db") as conn:
+    with _open_db(DB_PATH) as conn:
         rows = conn.execute(
             """
             SELECT name FROM conditions
@@ -116,9 +129,6 @@ async def condition_autocomplete(
         ).fetchall()
     return [app_commands.Choice(name=name, value=name) for (name,) in rows]
 
-# Ensure default 'NONE' condition exists
-cur.execute("INSERT OR IGNORE INTO conditions (name) VALUES ('NONE')")
-conn.commit()
 
 # --- 2. Bot Setup ---
 class HuntBot(discord.Client):
@@ -127,26 +137,42 @@ class HuntBot(discord.Client):
         self.tree = app_commands.CommandTree(self)
 
     async def setup_hook(self):
-        await self.tree.sync() # Syncs slash commands globally
+        if GUILD_ID is not None:
+            self.tree.copy_global_to(guild=GUILD_ID)
+            await self.tree.sync(guild=GUILD_ID)
+        else:
+            await self.tree.sync()
+
 
 bot = HuntBot()
+
 
 # --- 3. Slash Commands ---
 @bot.tree.command(name="add_item", description="Add a hunt item (normalized to lowercase)")
 @app_commands.default_permissions(administrator=True)
 async def add_item(interaction: discord.Interaction, name: str):
-    name = _norm_key(name)
-    cur.execute("INSERT OR IGNORE INTO items (name) VALUES (?)", (name,))
-    conn.commit()
-    await interaction.response.send_message(f"Added item: `{name}`")
+    key = _norm_key(name)
+    if not key:
+        await interaction.response.send_message("Provide a valid item name.", ephemeral=True)
+        return
+    with _open_db(DB_PATH) as conn:
+        conn.execute("INSERT OR IGNORE INTO items (name) VALUES (?);", (key,))
+        conn.commit()
+    await interaction.response.send_message(f"Added item: `{key}`")
+
 
 @bot.tree.command(name="add_condition", description="Add a new condition to the hunt pool")
 @app_commands.default_permissions(administrator=True)
 async def add_condition(interaction: discord.Interaction, name: str):
-    name = _norm_key(name)
-    cur.execute("INSERT OR IGNORE INTO conditions (name) VALUES (?)", (name,))
-    conn.commit()
-    await interaction.response.send_message(f"Added condition: `{name}`")
+    key = _norm_key(name)
+    if not key:
+        await interaction.response.send_message("Provide a valid condition name.", ephemeral=True)
+        return
+    with _open_db(DB_PATH) as conn:
+        conn.execute("INSERT OR IGNORE INTO conditions (name) VALUES (?);", (key,))
+        conn.commit()
+    await interaction.response.send_message(f"Added condition: `{key}`")
+
 
 @bot.tree.command(name="get_test", description="Get an untested item + condition combo")
 @app_commands.describe(item="Specific item (optional)", condition="Specific condition or NONE (optional)")
@@ -170,10 +196,14 @@ async def get_test(interaction: discord.Interaction, item: str = None, condition
         params.append(cond_filter)
 
     query += " ORDER BY RANDOM() LIMIT 1"
-    row = cur.execute(query, params).fetchone()
+    with _open_db(DB_PATH) as conn:
+        row = conn.execute(query, params).fetchone()
 
     if not row:
-        await interaction.response.send_message("No untested combinations found matching that filter!", ephemeral=True)
+        await interaction.response.send_message(
+            "No untested combinations found matching that filter!",
+            ephemeral=True,
+        )
         return
 
     item_name, condition_name = row
@@ -185,24 +215,31 @@ async def get_test(interaction: discord.Interaction, item: str = None, condition
 
 @bot.tree.command(name="done_test", description="Mark an item + condition combo as tested")
 @app_commands.autocomplete(item=item_autocomplete, condition=condition_autocomplete)
-async def done_test(interaction: discord.Interaction, item: str, condition: str = "NONE"):
+async def done_test(interaction: discord.Interaction, item: str, condition: str = "none"):
     item_name = _norm_key(item)
     cond_name = _norm_key(condition)
+    user_name = interaction.user.name
 
-    i_row = cur.execute("SELECT id FROM items WHERE name = ?", (item_name,)).fetchone()
-    c_row = cur.execute("SELECT id FROM conditions WHERE name = ?", (cond_name,)).fetchone()
+    with _open_db(DB_PATH) as conn:
+        i_row = conn.execute("SELECT id FROM items WHERE name = ?;", (item_name,)).fetchone()
+        c_row = conn.execute("SELECT id FROM conditions WHERE name = ?;", (cond_name,)).fetchone()
 
-    if not i_row or not c_row:
-        await interaction.response.send_message("Item or condition not found in DB. Add it first!", ephemeral=True)
-        return
+        if not i_row or not c_row:
+            await interaction.response.send_message(
+                "Item or condition not found in DB. Add it first!",
+                ephemeral=True,
+            )
+            return
 
-    cur.execute(
-        "INSERT OR IGNORE INTO tests (item_id, condition_id, completed_by) VALUES (?, ?, ?)",
-        (i_row[0], c_row[0], interaction.user.name)
+        conn.execute(
+            "INSERT OR IGNORE INTO tests (item_id, condition_id, completed_by) VALUES (?, ?, ?);",
+            (i_row[0], c_row[0], user_name),
+        )
+        conn.commit()
+
+    await interaction.response.send_message(
+        f"Logged as DONE: `{item_name}` + `{cond_name}` by **{user_name}**."
     )
-    conn.commit()
-    await interaction.response.send_message(f"Logged as DONE: `{item_name}` + `{cond_name}` by **{interaction.user.name}**.")
-
 
 
 @bot.tree.command(name="reset_db", description="Admin: wipe hunt data WITHOUT archiving")
@@ -235,16 +272,17 @@ async def reset_db(
         )
         return
 
-    with sqlite3.connect("hunt.db") as conn:
+    with _open_db(DB_PATH) as conn:
         if scope_key == "all":
             conn.execute("DELETE FROM tests;")
             conn.execute("DELETE FROM items;")
             conn.execute("DELETE FROM conditions;")
+            conn.execute("INSERT OR IGNORE INTO conditions (name) VALUES ('none');")
         else:
             conn.execute("DELETE FROM tests;")
         conn.commit()
 
-    _vacuum_db("hunt.db")
+    _vacuum_db(DB_PATH)
     await interaction.response.send_message(
         f"Wiped `{scope_key}` without archiving.",
         ephemeral=True,
@@ -281,7 +319,7 @@ async def end_step(
 
     step_label = f"step_{number}"
 
-    with sqlite3.connect("hunt.db") as conn:
+    with _open_db(DB_PATH) as conn:
         conn.execute("INSERT OR IGNORE INTO hunt_steps (step_name) VALUES (?);", (step_label,))
         step_id = conn.execute(
             "SELECT step_id FROM hunt_steps WHERE step_name = ?;",
@@ -293,7 +331,7 @@ async def end_step(
         conn.execute(
             """
             INSERT INTO archived_tests (step_id, item_name, condition_name, tested_by, completed_at)
-            SELECT ?, i.name, c.name, t.completed_by, CURRENT_TIMESTAMP
+            SELECT ?, i.name, c.name, COALESCE(t.completed_by, 'unknown'), CURRENT_TIMESTAMP
             FROM tests t
             JOIN items i ON i.id = t.item_id
             JOIN conditions c ON c.id = t.condition_id;
@@ -305,10 +343,11 @@ async def end_step(
         if wipe_pool:
             conn.execute("DELETE FROM items;")
             conn.execute("DELETE FROM conditions;")
+            conn.execute("INSERT OR IGNORE INTO conditions (name) VALUES ('none');")
 
         conn.commit()
 
-    _vacuum_db("hunt.db")
+    _vacuum_db(DB_PATH)
     extra = " and cleared `items`/`conditions`" if wipe_pool else ""
     await interaction.response.send_message(
         f"Archived **{archived_count}** tests under `{step_label}`, reset `tests`{extra}."
@@ -328,7 +367,7 @@ async def remove_item(interaction: discord.Interaction, item: str):
         await interaction.response.send_message("Provide a valid item name.", ephemeral=True)
         return
 
-    with sqlite3.connect("hunt.db") as conn:
+    with _open_db(DB_PATH) as conn:
         row = conn.execute("SELECT id FROM items WHERE LOWER(TRIM(name)) = ?;", (key,)).fetchone()
         if not row:
             await interaction.response.send_message(f"Item `{key}` was not found.", ephemeral=True)
@@ -357,7 +396,7 @@ async def remove_condition(interaction: discord.Interaction, condition: str):
         await interaction.response.send_message("Provide a valid condition name.", ephemeral=True)
         return
 
-    with sqlite3.connect("hunt.db") as conn:
+    with _open_db(DB_PATH) as conn:
         row = conn.execute("SELECT id FROM conditions WHERE LOWER(TRIM(name)) = ?;", (key,)).fetchone()
         if not row:
             await interaction.response.send_message(f"Condition `{key}` was not found.", ephemeral=True)
@@ -404,16 +443,17 @@ async def hunt_help(interaction: discord.Interaction):
                 "`/remove_item <item>` — Deletes an item and its active test rows.\n"
                 "`/remove_condition <condition>` — Deletes a condition and its active test rows.\n"
                 "`/end_step <number> [wipe_pool] [confirm]` — Archives the current step's tests under `step_<number>` and resets `tests` (optionally clears items/conditions).\n"
-                "`/reset_db [scope] [confirm]` — Wipes `tests` or `all` **without** archiving. Requires `confirm: CONFIRM`.\n"            
+                "`/reset_db [scope] [confirm]` — Wipes `tests` or `all` **without** archiving. Requires `confirm: CONFIRM`.\n"
             ),
             inline=False,
         )
 
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
+
 @bot.tree.command(name="hunt_display_items", description="Display all items currently in the hunt pool")
 async def hunt_display_items(interaction: discord.Interaction):
-    with sqlite3.connect("hunt.db") as conn:
+    with _open_db(DB_PATH) as conn:
         rows = conn.execute("SELECT name FROM items ORDER BY LOWER(name) ASC;").fetchall()
 
     if not rows:
@@ -423,7 +463,6 @@ async def hunt_display_items(interaction: discord.Interaction):
     lines = [f"• `{name}`" for (name,) in rows]
     body = "\n".join(lines)
 
-    # Stay safely under Discord's 4096-char embed description limit
     if len(body) > 3900:
         body = body[:3900].rsplit("\n", 1)[0] + f"\n...and more ({len(rows)} total)"
 
@@ -437,7 +476,7 @@ async def hunt_display_items(interaction: discord.Interaction):
 
 @bot.tree.command(name="hunt_display_conditions", description="Display all conditions currently in the hunt pool")
 async def hunt_display_conditions(interaction: discord.Interaction):
-    with sqlite3.connect("hunt.db") as conn:
+    with _open_db(DB_PATH) as conn:
         rows = conn.execute("SELECT name FROM conditions ORDER BY LOWER(name) ASC;").fetchall()
 
     if not rows:
@@ -457,9 +496,10 @@ async def hunt_display_conditions(interaction: discord.Interaction):
     )
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
+
 @bot.tree.command(name="status", description="Show progress for the current hunt step")
 async def status(interaction: discord.Interaction):
-    with sqlite3.connect("hunt.db") as conn:
+    with _open_db(DB_PATH) as conn:
         item_count = conn.execute("SELECT COUNT(*) FROM items;").fetchone()[0]
         cond_count = conn.execute("SELECT COUNT(*) FROM conditions;").fetchone()[0]
         done_count = conn.execute("SELECT COUNT(*) FROM tests;").fetchone()[0]
@@ -493,12 +533,9 @@ async def status(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed)
 
 
-
-
-
 class MarkDoneView(discord.ui.View):
     def __init__(self, item_name: str, condition_name: str):
-        super().__init__(timeout=3600)  # button stays active for 1 hour
+        super().__init__(timeout=3600)
         self.item_name = item_name
         self.condition_name = condition_name
 
@@ -506,9 +543,9 @@ class MarkDoneView(discord.ui.View):
     async def mark_done(self, interaction: discord.Interaction, button: discord.ui.Button):
         item_key = _norm_key(self.item_name)
         cond_key = _norm_key(self.condition_name)
-        user_str = str(interaction.user)
+        user_name = interaction.user.name
 
-        with sqlite3.connect("hunt.db") as conn:
+        with _open_db(DB_PATH) as conn:
             item_row = conn.execute(
                 "SELECT id FROM items WHERE LOWER(TRIM(name)) = ?;",
                 (item_key,),
@@ -544,7 +581,7 @@ class MarkDoneView(discord.ui.View):
 
             conn.execute(
                 "INSERT INTO tests (item_id, condition_id, completed_by) VALUES (?, ?, ?);",
-                (item_id, cond_id, user_str),
+                (item_id, cond_id, user_name),
             )
             conn.commit()
 
@@ -553,11 +590,10 @@ class MarkDoneView(discord.ui.View):
         await interaction.response.edit_message(view=self)
 
 
-
 @bot.tree.command(name="leaderboard", description="Show top testers for the current step or an archived step")
 @app_commands.describe(step="Optional step number (e.g. 1 for step_1). Leave blank for current step.")
 async def leaderboard(interaction: discord.Interaction, step: int = None):
-    with sqlite3.connect("hunt.db") as conn:
+    with _open_db(DB_PATH) as conn:
         if step is None:
             title = "Hunt Leaderboard — Current Step"
             rows = conn.execute(
@@ -618,12 +654,10 @@ async def leaderboard(interaction: discord.Interaction, step: int = None):
         color=discord.Color.gold(),
     )
     await interaction.response.send_message(embed=embed)
-load_dotenv()
+
+
 token = os.getenv("DISCORD_TOKEN")
 if not token:
     raise RuntimeError("DISCORD_TOKEN missing from .env or environment")
 
 bot.run(token)
-
-
-
