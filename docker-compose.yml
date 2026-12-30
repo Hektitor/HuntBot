@@ -1,0 +1,9 @@
+services:
+  hunterbot:
+    build: .
+    container_name: hunterbot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
