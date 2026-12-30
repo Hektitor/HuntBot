@@ -81,7 +81,6 @@ async def reset_db(
     )
 
 
-
 @app_commands.command(name="end_step", description="Admin: archive current step's tests and reset for the next step")
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(
